@@ -146,7 +146,7 @@ check() {
     # A directory the lock does not know is as wrong as a changed one.
     for d in "$vendors"/*/; do
       [ -d "$d" ] || continue
-      locked "$dir/vendor.lock" | grep -q "^$(basename "$d") " || { echo "FAIL ${d%/} is not in vendor.lock" >&2; rc=1; }
+      grep -q "^$(basename "$d") " < <(locked "$dir/vendor.lock") || { echo "FAIL ${d%/} is not in vendor.lock" >&2; rc=1; }
     done
     # Whatever the module can still reach that is not a local path is
     # downloaded at init time, which is what vendoring is there to prevent.
