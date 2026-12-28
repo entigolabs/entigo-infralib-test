@@ -11,6 +11,10 @@
 #                                ARNs) every package repository gets a policy
 #                                letting those principals pull, for a consumer
 #                                in another account
+# With OCI_IMAGES (the image list publish.sh takes) oras is also logged in to
+# the images' registries, where publish.sh tags them:
+#   docker.io                    DOCKER_USERNAME and DOCKER_PASSWORD
+#   public.ecr.aws, ghcr.io      as above
 # Run from the repository root, where modules/ is.
 set -euo pipefail
 IFS=, read -r -a regs <<<"${REGISTRIES:?}"
@@ -57,5 +61,21 @@ for r in "${regs[@]}"; do
         done
       fi ;;
     *) echo "ERROR: no login method for registry host $host (ghcr.io, public.ecr.aws and private ECR are supported)" >&2; exit 1 ;;
+  esac
+done
+
+# The registries of the release's images, unless logged in to above.
+for host in $(jq -r '.[].registries[].repository | split("/")[0]' <<<"${OCI_IMAGES:-[]}" | sort -u); do
+  for r in "${regs[@]}"; do [ "${r%%/*}" != "$host" ] || continue 2; done
+  case "$host" in
+    docker.io)
+      [ -n "${DOCKER_USERNAME:-}" ] && [ -n "${DOCKER_PASSWORD:-}" ] || { echo "ERROR: tagging the images in $host needs DOCKER_USERNAME and DOCKER_PASSWORD" >&2; exit 1; }
+      echo "$DOCKER_PASSWORD" | oras login docker.io -u "$DOCKER_USERNAME" --password-stdin ;;
+    public.ecr.aws)
+      aws ecr-public get-login-password --region us-east-1 | oras login public.ecr.aws -u AWS --password-stdin ;;
+    ghcr.io)
+      [ -n "${GH_TOKEN:-}" ] && [ -n "${GH_ACTOR:-}" ] || { echo "ERROR: $host needs GH_TOKEN and GH_ACTOR" >&2; exit 1; }
+      echo "$GH_TOKEN" | oras login ghcr.io -u "$GH_ACTOR" --password-stdin ;;
+    *) echo "ERROR: no login method for the image registry $host (docker.io, public.ecr.aws and ghcr.io are supported)" >&2; exit 1 ;;
   esac
 done

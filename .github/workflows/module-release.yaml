@@ -30,6 +30,8 @@
 # The version is <release_version.txt>.0 when the file's major.minor moved,
 # otherwise the latest release's patch plus one. OCI publishing logs in to
 # ghcr.io with the run's token and to public.ecr.aws with the AWS secrets;
+# oci_images in Docker Hub are tagged and signed with DOCKER_USERNAME and
+# DOCKER_PASSWORD;
 # the GitHub release's manifest.json asset is its completion marker.
 # With a SLACK_WEBHOOK_URL secret (plus SLACK_USERNAME, SLACK_ICON_EMOJI) a
 # failed environment, a failed release and a published release are posted
@@ -45,7 +47,7 @@ on:
         type: string
         default: ''
       oci_images:
-        description: optional JSON array of the container images that belong to the release, with their digests per registry, written to the index's manifest.json as "images"; the caller tags and signs them, the format is in scripts/oci/publish.sh
+        description: optional JSON array of the container images that belong to the release, with their digests per registry, tagged with the release and signed before the index is published, written to its manifest.json as "images" and listed in the release notes; the format is in scripts/oci/publish.sh
         type: string
         default: ''
       oci_supplier:
@@ -225,6 +227,13 @@ jobs:
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      # For tagging and signing oci_images that live in Docker Hub.
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+      # The certificate identity keyless cosign gives this job: a reusable
+      # workflow signs as itself, whoever calls it. The calling repository
+      # is in the certificate too, as the source repository.
+      OCI_SIGN_IDENTITY: '^https://github\.com/entigolabs/entigo-infralib-test/\.github/workflows/module-release\.yaml@'
       HAS_SLACK: ${{ secrets.SLACK_WEBHOOK_URL != '' }}
     steps:
     - uses: actions/checkout@v7
@@ -318,7 +327,36 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         NEW: ${{ steps.version.outputs.new }}
-      run: gh release upload "$NEW" --repo "${GITHUB_REPOSITORY}" --clobber "${RUNNER_TEMP}/oci-publish/manifest.json" "${RUNNER_TEMP}"/oci-publish/index-*.zip
+      run: |
+        set -euo pipefail
+        out="${RUNNER_TEMP}/oci-publish"
+        gh release upload "$NEW" --repo "${GITHUB_REPOSITORY}" --clobber "$out/manifest.json" "$out"/index-*.zip
+        # The images of the release, with the digests the signed index names,
+        # as a section of the release notes. It replaces an earlier one, so
+        # a resumed run changes nothing.
+        [ "$(jq '.images // [] | length' "$out/manifest.json")" -gt 0 ] || exit 0
+        {
+          echo "## Container images"
+          echo
+          echo "Tagged and signed with cosign before the index of the release was published. The digests are also in \`manifest.json\`:"
+          echo
+          echo "| Image | Tag | Digest |"
+          echo "| --- | --- | --- |"
+          jq -r '.images[] | .tag as $t | .registries[] | "| `\(.repository)` | `\($t)` | `\(.digest)` |"' "$out/manifest.json"
+          echo
+          echo "Verify a signature:"
+          echo
+          echo '```bash'
+          echo "cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \\"
+          echo "  --certificate-identity-regexp '${OCI_SIGN_IDENTITY}' \\"
+          echo "  --certificate-github-workflow-repository ${GITHUB_REPOSITORY} \\"
+          echo "  $(jq -r '.images[0] | .tag as $t | .registries | to_entries[0].value | "\(.repository):\($t)"' "$out/manifest.json")"
+          echo '```'
+        } > "$out/images.md"
+        gh release view "$NEW" --repo "${GITHUB_REPOSITORY}" --json body --jq .body > "$out/old.md"
+        { sed '/^## Container images$/,$d' "$out/old.md" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'; echo; cat "$out/images.md"; } > "$out/notes.md"
+        cmp -s "$out/old.md" "$out/notes.md" || gh release edit "$NEW" --repo "${GITHUB_REPOSITORY}" --notes-file "$out/notes.md"
+        cat "$out/images.md" >> "$GITHUB_STEP_SUMMARY"
     - name: Slack message
       if: success() && steps.version.outputs.needed == 'true' && steps.version.outputs.exists != 'true' && env.HAS_SLACK == 'true'
       uses: rtCamp/action-slack-notify@v2

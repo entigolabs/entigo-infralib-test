@@ -19,18 +19,27 @@
 #   OCI_IMAGES   optional JSON array of the container images that belong to
 #                the release, written to manifest.json as "images" so that the
 #                signed index pins them by digest the way it pins the
-#                packages. The script pushes, tags and signs no image; the
-#                caller does, and says what it released:
+#                packages. Every image gets its tag (tag-images.sh) and
+#                its cosign signature before the index is published, so a
+#                release whose images cannot be tagged and signed
+#                publishes no index. The script pushes no image; the
+#                caller does:
 #                  [{"name": "<image>", "registries": {"<label>": {
 #                     "repository": "<registry>/<image>", "digest": "sha256:...",
 #                     "sbom": {"linux/amd64": "sha256:...", ...}}}}]
 #                sbom is optional. An entry without a tag gets v<VERSION>.
-#   OCI_SIGN     "false" skips the cosign signatures of the index: keyless
+#   OCI_SIGN_IDENTITY  optional regexp of the certificate identity this run
+#                signs with (module-release.yaml sets its own). With it an
+#                image that identity already signed for this repository is
+#                not signed again, and a new signature is verified.
+#   OCI_SIGN     "false" skips the cosign signatures of the index and of the
+#                images: keyless
 #                signing needs an OIDC token (GitHub Actions provides one, a
 #                GitLab job can through id_tokens as SIGSTORE_ID_TOKEN) and
 #                a way to Sigstore's services
 # Needs helm, oras, cosign (unless OCI_SIGN=false), python3, jq, yq, zip and
-# rsync; login.sh next to this script does the registry logins.
+# rsync; login.sh next to this script does the registry logins, those of the
+# images' registries included.
 set -euo pipefail
 cd "${GITHUB_WORKSPACE:-.}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -214,6 +223,31 @@ for m in "${MIRRORS[@]}"; do
   echo "Verified $expected packages in $m"
 done
 
+# The images are tagged and signed before there is an index: without them no
+# index is published.
+"$HERE/tag-images.sh" <<<"$IMAGES_JSON"
+sign() { [ "${OCI_SIGN:-true}" = false ] || retry cosign sign --yes "$@"; }
+# An image keeps its digest over many releases and cosign refuses to verify
+# an artifact with too many signatures, so one that this identity already
+# signed is left alone. Without OCI_SIGN_IDENTITY that cannot be told.
+image_signed() {
+  [ -n "${OCI_SIGN_IDENTITY:-}" ] && cosign verify --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity-regexp "$OCI_SIGN_IDENTITY" ${GITHUB_REPOSITORY:+--certificate-github-workflow-repository "$GITHUB_REPOSITORY"} "$1" >/dev/null 2>&1
+}
+signed=()
+if [ "${OCI_SIGN:-true}" != false ]; then
+  while read -r ref; do
+    if image_signed "$ref"; then echo "$ref is signed"; else sign "$ref"; signed+=("$ref"); fi
+  done < <(jq -r '.[].registries[] | "\(.repository)@\(.digest)"' <<<"$IMAGES_JSON" | sort -u)
+fi
+# Checked after all of them are pushed, and retried: a registry does not
+# always serve a signature it was just pushed, ECR Public in particular.
+if [ -n "${OCI_SIGN_IDENTITY:-}" ]; then
+  for ref in "${signed[@]}"; do
+    retry image_signed "$ref" || { echo "ERROR: the signature of $ref does not verify" >&2; exit 1; }
+  done
+fi
+
 # Index: the released tree (no charts/, tests, READMEs), manifest.json and an SBOM, signed.
 stage=$(mktemp -d)
 tree=(modules); [ -d providers ] && tree+=(providers)
@@ -231,7 +265,6 @@ cd "$stage"
 digest=$(retry oras push --artifact-type=application/vnd.entigo.agentpkg --format go-template --template '{{.digest}}' \
   "$PRIMARY/index:$VERSION" "index-$VERSION.zip:archive/zip")
 [ -n "$digest" ] || { echo "ERROR: no index digest" >&2; exit 1; }
-sign() { [ "${OCI_SIGN:-true}" = false ] || cosign sign --yes "$@"; }
 sign "$PRIMARY/index@$digest"
 sbom=$(retry oras attach --artifact-type application/vnd.syft.sbom --format go-template --template '{{.digest}}' \
   "$PRIMARY/index:$VERSION" index-sbom.spdx.json:application/spdx+json)
