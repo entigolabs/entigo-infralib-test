@@ -17,7 +17,7 @@
 // appended as steps of their own.
 //
 //	sources:
-//	  - url: https://github.com/entigolabs/entigo-infralib-release
+//	  - url: oci://public.ecr.aws/entigolabs/entigo-infralib-release
 //	steps:
 //	  - name: net
 //	    type: terraform

@@ -2,9 +2,7 @@
 # one job per environment, test it, and when main is ahead of the latest
 # release, tag it and create the GitHub release. Optionally also publish the
 # modules as OCI packages (charts, modules, SBOMs and a signed index, mirrored
-# to every listed registry) and to a release repository (the way
-# entigo-infralib-release is made). The release repository predates OCI
-# publishing and is not required.
+# to every listed registry).
 #
 #   on:
 #     workflow_run:
@@ -21,7 +19,6 @@
 #         clouds: ${{ inputs.cloud || '' }}
 #         oci_registries: ghcr.io/<org>/<repo>-release,public.ecr.aws/<alias>/<repo>-release   # optional
 #         oci_images: ${{ needs.<job>.outputs.images }}                                        # optional
-#         release_repo: https://github.com/<org>/<repo>-release                                # optional
 #       secrets: inherit
 #
 # A run limited to some clouds or environments is a partial run: main is
@@ -37,9 +34,7 @@
 # With a SLACK_WEBHOOK_URL secret (plus SLACK_USERNAME, SLACK_ICON_EMOJI) a
 # failed environment, a failed release and a published release are posted
 # to Slack; without it nothing is posted.
-# Publishing to release_repo needs the SSH_PRIVATE_KEY secret, a deploy key
-# with write access there, and that repository's tag is its marker. A run
-# that died after creating the GitHub release resumes what is missing.
+# A run that died after creating the GitHub release resumes what is missing.
 name: Module release
 
 on:
@@ -55,10 +50,6 @@ on:
         default: ''
       oci_supplier:
         description: optional legal name of the organisation that supplies the release, for the supplier and creator fields of the SBOMs; the repository owner when empty
-        type: string
-        default: ''
-      release_repo:
-        description: optional git URL (https://github.com/<org>/<repo>) to publish the modules to, without their tests
         type: string
         default: ''
 
@@ -244,11 +235,9 @@ jobs:
       id: version
       env:
         GH_TOKEN: ${{ github.token }}
-        RELEASE_REPO: ${{ inputs.release_repo }}
         OCI_REGISTRIES: ${{ inputs.oci_registries }}
       run: |
         set -euo pipefail
-        release_repo_slug=${RELEASE_REPO#https://github.com/}
         latest=$(gh release view --repo "${GITHUB_REPOSITORY}" --json tagName,targetCommitish --jq '.tagName + " " + .targetCommitish' 2>/dev/null || echo "")
         latest_tag=${latest%% *}
         main_sha=$(git rev-parse HEAD)
@@ -260,9 +249,6 @@ jobs:
           if [ "$latest_sha" = "$main_sha" ]; then
             # main is released; make sure every configured destination got it.
             complete=true
-            if [ -n "${RELEASE_REPO}" ] && ! gh api "repos/${release_repo_slug}/git/ref/tags/${latest_tag}" >/dev/null 2>&1; then
-              echo "::warning::release ${latest_tag} exists but ${release_repo_slug} has no such tag, resuming its publish"; complete=false
-            fi
             if [ -n "${OCI_REGISTRIES}" ] && ! gh release view "${latest_tag}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' | grep -qx manifest.json; then
               echo "::warning::release ${latest_tag} exists but has no manifest.json asset, resuming its OCI publish"; complete=false
             fi
@@ -333,40 +319,6 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         NEW: ${{ steps.version.outputs.new }}
       run: gh release upload "$NEW" --repo "${GITHUB_REPOSITORY}" --clobber "${RUNNER_TEMP}/oci-publish/manifest.json" "${RUNNER_TEMP}"/oci-publish/index-*.zip
-    - name: Publish to ${{ inputs.release_repo }}
-      if: steps.version.outputs.needed == 'true' && inputs.release_repo != ''
-      env:
-        SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-        RELEASE_REPO: ${{ inputs.release_repo }}
-        NEW: ${{ steps.version.outputs.new }}
-        NOTES: ${{ steps.notes.outputs.notes }}
-      run: |
-        set -euo pipefail
-        [ -n "${SSH_PRIVATE_KEY}" ] || { echo "::error::SSH_PRIVATE_KEY secret (deploy key with write access to ${RELEASE_REPO}) is not set" >&2; exit 1; }
-        mkdir -p ~/.ssh && echo "${SSH_PRIVATE_KEY}" > ~/.ssh/id_release && chmod 600 ~/.ssh/id_release
-        ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
-        export GIT_SSH_COMMAND="ssh -i ~/.ssh/id_release -o IdentitiesOnly=yes"
-        slug=${RELEASE_REPO#https://github.com/}
-        git clone "git@github.com:${slug}.git" "${RUNNER_TEMP}/release"
-        # Modules only, without their tests: the release is what the agent consumes.
-        rsync -a --delete --exclude 'test' --exclude 'test.sh' modules/ "${RUNNER_TEMP}/release/modules/"
-        [ -f LICENSE.txt ] && cp LICENSE.txt "${RUNNER_TEMP}/release/"
-        cd "${RUNNER_TEMP}/release"
-        git config user.name "GitHub Actions" && git config user.email "actions@github.com"
-        git add --all
-        if git diff --cached --quiet; then
-          echo "Nothing to commit, files already match ${NEW}"
-        else
-          git commit -m "Release ${NEW}" -m "${NOTES}" -m "Published from ${GITHUB_REPOSITORY}@${GITHUB_SHA}"
-          git push
-        fi
-        if git rev-parse -q --verify "refs/tags/${NEW}" >/dev/null; then
-          echo "Tag ${NEW} already exists in ${slug}"
-        else
-          git tag -a "${NEW}" -m "Release ${NEW}" -m "${NOTES}"
-          git push origin "${NEW}"
-        fi
-        echo "Published ${NEW} to ${RELEASE_REPO}"
     - name: Slack message
       if: success() && steps.version.outputs.needed == 'true' && steps.version.outputs.exists != 'true' && env.HAS_SLACK == 'true'
       uses: rtCamp/action-slack-notify@v2

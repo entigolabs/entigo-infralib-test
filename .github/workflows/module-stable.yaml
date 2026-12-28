@@ -12,11 +12,11 @@
 #       uses: entigolabs/entigo-infralib-test/.github/workflows/module-stable.yaml@main
 #       with:
 #         clouds: ${{ inputs.cloud || '' }}
-#         release_repo: https://github.com/<org>/<repo>-release   # optional
+#         source: oci://ghcr.io/<org>/<repo>-release   # optional
 #       secrets: inherit
 #
-# The repository's own modules come from release_repo when given, otherwise
-# from the repository itself; either way the agent takes the latest release.
+# The repository's own modules come from source when given, otherwise from
+# the repository itself; either way the agent takes the latest release.
 # The tests are those of the repository at its latest release tag, so the
 # two match. Credentials as in module-pull-request.yaml. With a
 # SLACK_WEBHOOK_URL secret (plus SLACK_USERNAME, SLACK_ICON_EMOJI) a failed
@@ -30,12 +30,8 @@ name: Module stable
 on:
   workflow_call:
     inputs:
-      release_repo:
-        description: optional git URL the releases are published to; the agent source of the repository's modules, default the repository itself
-        type: string
-        default: ''
       source:
-        description: optional agent source for the repository's modules that overrides release_repo, e.g. oci://ghcr.io/<org>/<repo>-release
+        description: optional agent source for the repository's modules, e.g. oci://ghcr.io/<org>/<repo>-release; default the repository itself
         type: string
         default: ''
 
@@ -155,7 +151,7 @@ jobs:
       # The version is pinned to the release under test rather than left to the
       # agent's "latest": deterministic, and it sidesteps the agent checking a
       # module against the version recorded in state when the source changes.
-      run: ./test.sh agent --env ${{ matrix.environment }} --source ${{ inputs.source || inputs.release_repo || format('{0}/{1}', github.server_url, github.repository) }} --version ${{ needs.plan.outputs.release }}
+      run: ./test.sh agent --env ${{ matrix.environment }} --source ${{ inputs.source || format('{0}/{1}', github.server_url, github.repository) }} --version ${{ needs.plan.outputs.release }}
     - uses: entigolabs/entigo-infralib-test/.github/actions/kubeconfig@main
       with:
         environments: ${{ matrix.environment }}
