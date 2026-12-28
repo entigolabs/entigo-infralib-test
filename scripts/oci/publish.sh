@@ -19,8 +19,10 @@
 #   OCI_IMAGES   optional JSON array of the container images that belong to
 #                the release, written to manifest.json as "images" so that the
 #                signed index pins them by digest the way it pins the
-#                packages. The script pushes, tags and signs no image; the
-#                caller does, and says what it released:
+#                packages. Every image gets its tag before the index is
+#                published (tag-images.sh), so a release whose images
+#                cannot be tagged publishes no index. The script pushes
+#                and signs no image; the caller does:
 #                  [{"name": "<image>", "registries": {"<label>": {
 #                     "repository": "<registry>/<image>", "digest": "sha256:...",
 #                     "sbom": {"linux/amd64": "sha256:...", ...}}}}]
@@ -30,7 +32,8 @@
 #                GitLab job can through id_tokens as SIGSTORE_ID_TOKEN) and
 #                a way to Sigstore's services
 # Needs helm, oras, cosign (unless OCI_SIGN=false), python3, jq, yq, zip and
-# rsync; login.sh next to this script does the registry logins.
+# rsync; login.sh next to this script does the registry logins, those of the
+# images' registries included.
 set -euo pipefail
 cd "${GITHUB_WORKSPACE:-.}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -213,6 +216,9 @@ for m in "${MIRRORS[@]}"; do
   [ "$fail" -eq 0 ] || exit 1
   echo "Verified $expected packages in $m"
 done
+
+# The images are tagged before there is an index: without the tags no index is published.
+"$HERE/tag-images.sh" <<<"$IMAGES_JSON"
 
 # Index: the released tree (no charts/, tests, READMEs), manifest.json and an SBOM, signed.
 stage=$(mktemp -d)
